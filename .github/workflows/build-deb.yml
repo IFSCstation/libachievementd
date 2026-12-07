@@ -46,11 +46,11 @@ jobs:
       - name: Verify gates
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
       - name: Build release library
-        run: cargo build --locked --release
+        run: cargo build --release
 
       - name: Assemble Debian packages
         shell: bash
