@@ -1,0 +1,390 @@
+
+name: Build .deb (arm64)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: Build libachievementd packages (.deb, arm64)
+    runs-on: ubuntu-24.04-arm
+
+    env:
+      # Increment this whenever the library ABI becomes incompatible.
+      LIBACHIEVEMENTD_ABI: "0"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            binutils \
+            dpkg-dev \
+            patchelf
+
+      - name: Verify gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Build release library
+        run: cargo build --locked --release
+
+      - name: Assemble Debian packages
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Verify architecture.
+          arch="$(dpkg --print-architecture)"
+          if [[ "$arch" != "arm64" ]]; then
+            echo "::error::Expected arm64, got $arch"
+            exit 1
+          fi
+
+          multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+
+          if [[ "$multiarch" != "aarch64-linux-gnu" ]]; then
+            echo "::error::Unexpected multiarch triplet: $multiarch"
+            exit 1
+          fi
+
+          # Read the package version from Cargo.toml.
+          version="$(
+            python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              manifest = tomllib.load(f)
+
+          try:
+              print(manifest["package"]["version"])
+          except KeyError:
+              raise SystemExit(
+                  "Cargo.toml must declare [package].version"
+              )
+          PY
+          )"
+
+          deb_version="${version}-1"
+          abi_version="${LIBACHIEVEMENTD_ABI}"
+
+          if [[ ! "$abi_version" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid ABI version: $abi_version"
+            exit 1
+          fi
+
+          # Release tags must match Cargo.toml.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF#refs/tags/v}"
+
+            if [[ "$tag_version" != "$version" ]]; then
+              echo "::error::Tag version ($tag_version) does not match Cargo.toml ($version)"
+              exit 1
+            fi
+          fi
+
+          runtime_pkg="libachievementd${abi_version}"
+          dev_pkg="libachievementd-dev"
+
+          soname="libachievementd.so.${abi_version}"
+          library_filename="libachievementd.so.${version}"
+
+          source_library="target/release/libachievementd_native.so"
+
+          if [[ ! -f "$source_library" ]]; then
+            echo "::error::Missing library: $source_library"
+            echo "Check the [lib] configuration in Cargo.toml."
+            exit 1
+          fi
+
+          # Verify the resulting ELF architecture.
+          machine="$(
+            readelf -h "$source_library" |
+              awk -F: '/Machine:/ {
+                sub(/^[[:space:]]+/, "", $2)
+                print $2
+                exit
+              }'
+          )"
+
+          if [[ "$machine" != "AArch64" ]]; then
+            echo "::error::Expected AArch64 ELF, got $machine"
+            exit 1
+          fi
+
+          echo "Building packages:"
+          echo "  Runtime: $runtime_pkg ($deb_version)"
+          echo "  Development: $dev_pkg ($deb_version)"
+          echo "  SONAME: $soname"
+
+          # Prepare package directories.
+          work="$RUNNER_TEMP/deb-build"
+
+          runtime_root="$work/debian/$runtime_pkg"
+          dev_root="$work/debian/$dev_pkg"
+
+          runtime_lib_dir="$runtime_root/usr/lib/$multiarch"
+          dev_lib_dir="$dev_root/usr/lib/$multiarch"
+
+          mkdir -p \
+            "$runtime_root/DEBIAN" \
+            "$dev_root/DEBIAN" \
+            "$runtime_lib_dir" \
+            "$dev_lib_dir" \
+            "$dev_root/usr/include"
+
+          # Install and configure the shared library.
+          runtime_library="$runtime_lib_dir/$library_filename"
+
+          install -m0644 "$source_library" "$runtime_library"
+
+          # Explicitly set the ELF SONAME.
+          patchelf --set-soname "$soname" "$runtime_library"
+
+          # Remove unnecessary symbols.
+          strip --strip-unneeded "$runtime_library"
+
+          actual_soname="$(patchelf --print-soname "$runtime_library")"
+
+          if [[ "$actual_soname" != "$soname" ]]; then
+            echo "::error::Incorrect SONAME: $actual_soname"
+            exit 1
+          fi
+
+          # Verify the exported FFI symbols.
+          nm -D --defined-only "$runtime_library" |
+            awk '{print $NF}' > "$RUNNER_TEMP/achievementd-exports.txt"
+
+          required_symbols=(
+            achievementd_init
+            achievementd_unlock
+            achievementd_event
+            achievementd_snapshot
+            achievementd_free_string
+            achievementd_is_available
+          )
+
+          for symbol in "${required_symbols[@]}"; do
+            if ! grep -Fxq "$symbol" "$RUNNER_TEMP/achievementd-exports.txt"; then
+              echo "::error::Missing exported FFI symbol: $symbol"
+              exit 1
+            fi
+          done
+
+          # Runtime SONAME symlink.
+          ln -s "$library_filename" "$runtime_lib_dir/$soname"
+
+          # Generate the public C header.
+          cat > "$dev_root/usr/include/achievementd.h" <<'EOF'
+          /* libachievementd - Station Achievement Daemon FFI */
+          #ifndef ACHIEVEMENTD_H
+          #define ACHIEVEMENTD_H
+
+          #include <stdbool.h>
+
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          bool achievementd_init(const char* game_id, const char* user);
+          bool achievementd_unlock(const char* achievement_id);
+          bool achievementd_event(const char* event, unsigned long long count);
+          const char* achievementd_snapshot(void);
+          void achievementd_free_string(const char* ptr);
+          bool achievementd_is_available(void);
+
+          #ifdef __cplusplus
+          }
+          #endif
+
+          #endif
+          EOF
+
+          # Development linker symlink.
+          ln -s "$soname" "$dev_lib_dir/libachievementd.so"
+
+          # Validate that the header is usable from C and C++.
+          cat > "$RUNNER_TEMP/header-smoke.c" <<'EOF'
+          #include "achievementd.h"
+          int main(void) { return 0; }
+          EOF
+
+          cp "$RUNNER_TEMP/header-smoke.c" "$RUNNER_TEMP/header-smoke.cpp"
+
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only \
+            -I "$dev_root/usr/include" \
+            "$RUNNER_TEMP/header-smoke.c"
+
+          c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only \
+            -I "$dev_root/usr/include" \
+            "$RUNNER_TEMP/header-smoke.cpp"
+
+          # Create a minimal Debian packaging control context
+          # for automatic shared-library dependency detection.
+          mkdir -p "$work/debian"
+
+          cat > "$work/debian/control" <<EOF
+          Source: libachievementd
+          Section: libs
+          Priority: optional
+          Maintainer: IFSCstation <maintainer@ifscstation.org>
+
+          Package: $runtime_pkg
+          Architecture: arm64
+          Description: Native shared library for station-achievementd
+           FFI library for communicating with the station-achievementd daemon.
+          EOF
+
+          # Detect dependencies from the actual ELF binary.
+          shlibdeps_output="$(
+            cd "$work"
+
+            dpkg-shlibdeps -O \
+              --package="$runtime_pkg" \
+              -e"debian/$runtime_pkg/usr/lib/$multiarch/$library_filename"
+          )"
+
+          runtime_depends="$(
+            printf '%s\n' "$shlibdeps_output" |
+              awk -F= '
+                $1 == "shlibs:Depends" {
+                  print substr($0, index($0, "=") + 1)
+                  exit
+                }
+              '
+          )"
+
+          echo "Detected runtime dependencies: ${runtime_depends:-none}"
+
+          # Generate runtime package control file.
+          {
+            cat <<EOF
+          Package: $runtime_pkg
+          Version: $deb_version
+          Section: libs
+          Priority: optional
+          Architecture: arm64
+          Maintainer: IFSCstation <maintainer@ifscstation.org>
+          EOF
+
+            if [[ -n "$runtime_depends" ]]; then
+              printf 'Depends: %s\n' "$runtime_depends"
+            fi
+
+            cat <<EOF
+          Description: Native shared library for station-achievementd
+           FFI library for communicating with the station-achievementd daemon.
+           Provides functions for unlocking achievements and querying state.
+          EOF
+          } > "$runtime_root/DEBIAN/control"
+
+          # Generate the shlibs metadata for dependent packages.
+          printf 'libachievementd %s %s (>= %s)\n' \
+            "$abi_version" \
+            "$runtime_pkg" \
+            "$deb_version" \
+            > "$runtime_root/DEBIAN/shlibs"
+
+          # Register the ldconfig trigger.
+          printf 'activate-noawait ldconfig\n' \
+            > "$runtime_root/DEBIAN/triggers"
+
+          # Development package control file.
+          cat > "$dev_root/DEBIAN/control" <<EOF
+          Package: $dev_pkg
+          Version: $deb_version
+          Section: libdevel
+          Priority: optional
+          Architecture: arm64
+          Maintainer: IFSCstation <maintainer@ifscstation.org>
+          Depends: $runtime_pkg (= $deb_version)
+          Description: Development files for libachievementd
+           Header and linker symlink for applications using libachievementd.
+          EOF
+
+          # Generate deterministic Debian changelogs.
+          commit_epoch="$(git log -1 --format=%ct)"
+          changelog_date="$(LC_ALL=C date -Ru -d "@${commit_epoch}")"
+
+          write_changelog() {
+            local package="$1"
+            local package_root="$2"
+            local changelog_file="$RUNNER_TEMP/${package}.changelog"
+
+            cat > "$changelog_file" <<EOF
+          $package ($deb_version) unstable; urgency=medium
+
+            * Build ARM64 shared library package.
+
+           -- IFSCstation <maintainer@ifscstation.org>  $changelog_date
+          EOF
+
+            gzip -n -9 -c "$changelog_file" \
+              > "$package_root/usr/share/doc/$package/changelog.Debian.gz"
+          }
+
+          mkdir -p \
+            "$runtime_root/usr/share/doc/$runtime_pkg" \
+            "$dev_root/usr/share/doc/$dev_pkg"
+
+          write_changelog "$runtime_pkg" "$runtime_root"
+          write_changelog "$dev_pkg" "$dev_root"
+
+          # Build both Debian packages.
+          runtime_deb="$RUNNER_TEMP/${runtime_pkg}_${deb_version}_arm64.deb"
+          dev_deb="$RUNNER_TEMP/${dev_pkg}_${deb_version}_arm64.deb"
+
+          dpkg-deb --build --root-owner-group \
+            "$runtime_root" "$runtime_deb"
+
+          dpkg-deb --build --root-owner-group \
+            "$dev_root" "$dev_deb"
+
+          # Validate the resulting packages.
+          for package in "$runtime_deb" "$dev_deb"; do
+            package_arch="$(dpkg-deb -f "$package" Architecture)"
+
+            if [[ "$package_arch" != "arm64" ]]; then
+              echo "::error::Invalid package architecture: $package_arch"
+              exit 1
+            fi
+
+            echo "========================================"
+            dpkg-deb --info "$package"
+            dpkg-deb --contents "$package"
+          done
+
+          echo "Successfully built:"
+          echo "  $runtime_deb"
+          echo "  $dev_deb"
+
+      - name: Upload Debian packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: libachievementd-arm64-debs
+          path: |
+            ${{ runner.temp }}/libachievementd0_*.deb
+            ${{ runner.temp }}/libachievementd-dev_*.deb
+          if-no-files-found: error
