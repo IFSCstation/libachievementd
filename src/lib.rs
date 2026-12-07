@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
-use std::os::unix::net::UnixStream;
 use std::io::{BufRead, BufReader, Write};
+use std::os::raw::c_char;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
@@ -27,29 +29,66 @@ struct ApiError {
     message: String,
 }
 
-static mut SOCKET_PATH: Option<PathBuf> = None;
-static mut GAME_ID: Option<String> = None;
-static mut DEFAULT_USER: Option<String> = None;
+#[derive(Default)]
+struct State {
+    socket_path: Option<PathBuf>,
+    game_id: Option<String>,
+    default_user: Option<String>,
+}
+
+fn state() -> &'static Mutex<State> {
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(State::default()))
+}
+
+fn lock_state() -> MutexGuard<'static, State> {
+    state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn default_socket_path() -> PathBuf {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(runtime_dir).join("achievementd/achievementd.sock")
+}
 
 fn get_socket_path() -> PathBuf {
-    unsafe {
-        SOCKET_PATH.clone().unwrap_or_else(|| {
-            let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-                .unwrap_or_else(|_| "/tmp".to_string());
-            PathBuf::from(runtime_dir).join("achievementd/achievementd.sock")
-        })
+    lock_state()
+        .socket_path
+        .clone()
+        .unwrap_or_else(default_socket_path)
+}
+
+fn credentials() -> Option<(String, String)> {
+    let state = lock_state();
+    match (&state.game_id, &state.default_user) {
+        (Some(game_id), Some(user)) => Some((game_id.clone(), user.clone())),
+        _ => None,
     }
+}
+
+/// # Safety
+///
+/// `ptr` must be either null or a valid pointer to a NUL-terminated C string.
+unsafe fn c_string(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+
+    CStr::from_ptr(ptr).to_str().ok().map(str::to_owned)
 }
 
 fn send_request(method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let socket_path = get_socket_path();
-    
+
     let mut stream = UnixStream::connect(&socket_path)
         .map_err(|e| format!("connect {}: {}", socket_path.display(), e))?;
-    
-    stream.set_read_timeout(Some(SOCKET_TIMEOUT))
+
+    stream
+        .set_read_timeout(Some(SOCKET_TIMEOUT))
         .map_err(|e| format!("set read timeout: {}", e))?;
-    stream.set_write_timeout(Some(SOCKET_TIMEOUT))
+    stream
+        .set_write_timeout(Some(SOCKET_TIMEOUT))
         .map_err(|e| format!("set write timeout: {}", e))?;
 
     let request = RequestEnvelope {
@@ -58,21 +97,24 @@ fn send_request(method: &str, params: serde_json::Value) -> Result<serde_json::V
         params,
     };
 
-    let request_line = serde_json::to_string(&request)
-        .map_err(|e| format!("serialize request: {}", e))? + "\n";
+    let request_line =
+        serde_json::to_string(&request).map_err(|e| format!("serialize request: {}", e))? + "\n";
 
-    stream.write_all(request_line.as_bytes())
+    stream
+        .write_all(request_line.as_bytes())
         .map_err(|e| format!("write request: {}", e))?;
-    stream.flush()
+    stream
+        .flush()
         .map_err(|e| format!("flush request: {}", e))?;
 
     let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
-    reader.read_line(&mut response_line)
+    reader
+        .read_line(&mut response_line)
         .map_err(|e| format!("read response: {}", e))?;
 
-    let response: Response = serde_json::from_str(&response_line.trim())
-        .map_err(|e| format!("parse response: {}", e))?;
+    let response: Response =
+        serde_json::from_str(response_line.trim()).map_err(|e| format!("parse response: {}", e))?;
 
     if response.ok {
         Ok(response.result.unwrap_or(serde_json::Value::Null))
@@ -83,81 +125,65 @@ fn send_request(method: &str, params: serde_json::Value) -> Result<serde_json::V
     }
 }
 
+/// # Safety
+///
+/// `game_id` and `user` must be either null or valid pointers to
+/// NUL-terminated C strings that remain valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn achievementd_init(
-    game_id: *const std::os::raw::c_char,
-    user: *const std::os::raw::c_char,
-) -> bool {
-    let game_id_str = unsafe {
-        if game_id.is_null() { return false; }
-        match CStr::from_ptr(game_id).to_str() { Ok(s) => s.to_string(), Err(_) => return false }
-    };
-    
-    let user_str = unsafe {
-        if user.is_null() { return false; }
-        match CStr::from_ptr(user).to_str() { Ok(s) => s.to_string(), Err(_) => return false }
+pub unsafe extern "C" fn achievementd_init(game_id: *const c_char, user: *const c_char) -> bool {
+    let (Some(game_id), Some(user)) = (c_string(game_id), c_string(user)) else {
+        return false;
     };
 
-    unsafe {
-        GAME_ID = Some(game_id_str);
-        DEFAULT_USER = Some(user_str);
-        
-        let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-            .unwrap_or_else(|_| "/tmp".to_string());
-        SOCKET_PATH = Some(PathBuf::from(runtime_dir).join("achievementd/achievementd.sock"));
-    }
-    
+    let mut state = lock_state();
+    state.game_id = Some(game_id);
+    state.default_user = Some(user);
+    state.socket_path = Some(default_socket_path());
+
     true
 }
 
+/// # Safety
+///
+/// `achievement_id` must be either null or a valid pointer to a
+/// NUL-terminated C string that remains valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn achievementd_unlock(
-    achievement_id: *const std::os::raw::c_char,
-) -> bool {
-    let achievement_id_str = unsafe {
-        if achievement_id.is_null() { return false; }
-        match CStr::from_ptr(achievement_id).to_str() { Ok(s) => s.to_string(), Err(_) => return false }
+pub unsafe extern "C" fn achievementd_unlock(achievement_id: *const c_char) -> bool {
+    let Some(achievement_id) = c_string(achievement_id) else {
+        return false;
     };
 
-    let game_id = unsafe { GAME_ID.as_ref() }.cloned();
-    let user = unsafe { DEFAULT_USER.as_ref() }.cloned();
-    
-    let (game_id, user) = match (game_id, user) {
-        (Some(g), Some(u)) => (g, u),
-        _ => return false,
+    let Some((game_id, user)) = credentials() else {
+        return false;
     };
 
     let params = serde_json::json!({
         "game": game_id,
         "username": user,
-        "achievements": [achievement_id_str],
+        "achievements": [achievement_id],
     });
 
     send_request("unlock", params).is_ok()
 }
 
+/// # Safety
+///
+/// `event` must be either null or a valid pointer to a NUL-terminated C
+/// string that remains valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn achievementd_event(
-    event: *const std::os::raw::c_char,
-    count: u64,
-) -> bool {
-    let event_str = unsafe {
-        if event.is_null() { return false; }
-        match CStr::from_ptr(event).to_str() { Ok(s) => s.to_string(), Err(_) => return false }
+pub unsafe extern "C" fn achievementd_event(event: *const c_char, count: u64) -> bool {
+    let Some(event) = c_string(event) else {
+        return false;
     };
 
-    let game_id = unsafe { GAME_ID.as_ref() }.cloned();
-    let user = unsafe { DEFAULT_USER.as_ref() }.cloned();
-    
-    let (game_id, user) = match (game_id, user) {
-        (Some(g), Some(u)) => (g, u),
-        _ => return false,
+    let Some((game_id, user)) = credentials() else {
+        return false;
     };
 
     let params = serde_json::json!({
         "game": game_id,
         "username": user,
-        "event": event_str,
+        "event": event,
         "count": count,
     });
 
@@ -165,13 +191,9 @@ pub extern "C" fn achievementd_event(
 }
 
 #[no_mangle]
-pub extern "C" fn achievementd_snapshot() -> *mut std::os::raw::c_char {
-    let game_id = unsafe { GAME_ID.as_ref() }.cloned();
-    let user = unsafe { DEFAULT_USER.as_ref() }.cloned();
-    
-    let (game_id, user) = match (game_id, user) {
-        (Some(g), Some(u)) => (g, u),
-        _ => return std::ptr::null_mut(),
+pub extern "C" fn achievementd_snapshot() -> *mut c_char {
+    let Some((game_id, user)) = credentials() else {
+        return std::ptr::null_mut();
     };
 
     let params = serde_json::json!({
@@ -182,16 +204,22 @@ pub extern "C" fn achievementd_snapshot() -> *mut std::os::raw::c_char {
     match send_request("snapshot", params) {
         Ok(result) => {
             let json = serde_json::to_string(&result).unwrap_or_default();
-            CString::new(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+            CString::new(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut())
         }
         Err(_) => std::ptr::null_mut(),
     }
 }
 
+/// # Safety
+///
+/// `ptr` must be null or a pointer previously returned by
+/// [`achievementd_snapshot`] that has not already been freed.
 #[no_mangle]
-pub extern "C" fn achievementd_free_string(ptr: *mut std::os::raw::c_char) {
+pub unsafe extern "C" fn achievementd_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        unsafe { drop(CString::from_raw(ptr)); }
+        drop(CString::from_raw(ptr));
     }
 }
 
