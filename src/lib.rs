@@ -125,14 +125,37 @@ fn send_request(method: &str, params: serde_json::Value) -> Result<serde_json::V
     }
 }
 
+// NOTE ON THE GAME MAKER ABI
+//
+// GameMaker's native extension bridge uses the C ABI with a very specific
+// convention on 64-bit targets:
+//
+//   * every "real" argument is passed as a C `double`
+//   * every "string" argument is passed as `const char *`
+//   * a function returning a "real" must return a C `double`
+//   * a function returning a "string" must return a `char *`
+//
+// C `bool` (1 byte in `al`) and `u64` would NOT be interpreted correctly by
+// the runner, so all numeric entry points below use `f64`. The functions keep
+// their historical names so old callers keep working.
+
+/// Convert a C `double` GameMaker passes us into a saturating `u64`.
+fn count_from_f64(count: f64) -> u64 {
+    if !count.is_finite() || count <= 0.0 {
+        0
+    } else {
+        count as u64
+    }
+}
+
 /// # Safety
 ///
 /// `game_id` and `user` must be either null or valid pointers to
 /// NUL-terminated C strings that remain valid for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn achievementd_init(game_id: *const c_char, user: *const c_char) -> bool {
+pub unsafe extern "C" fn achievementd_init(game_id: *const c_char, user: *const c_char) -> f64 {
     let (Some(game_id), Some(user)) = (c_string(game_id), c_string(user)) else {
-        return false;
+        return 0.0;
     };
 
     let mut state = lock_state();
@@ -140,7 +163,7 @@ pub unsafe extern "C" fn achievementd_init(game_id: *const c_char, user: *const 
     state.default_user = Some(user);
     state.socket_path = Some(default_socket_path());
 
-    true
+    1.0
 }
 
 /// # Safety
@@ -148,13 +171,13 @@ pub unsafe extern "C" fn achievementd_init(game_id: *const c_char, user: *const 
 /// `achievement_id` must be either null or a valid pointer to a
 /// NUL-terminated C string that remains valid for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn achievementd_unlock(achievement_id: *const c_char) -> bool {
+pub unsafe extern "C" fn achievementd_unlock(achievement_id: *const c_char) -> f64 {
     let Some(achievement_id) = c_string(achievement_id) else {
-        return false;
+        return 0.0;
     };
 
     let Some((game_id, user)) = credentials() else {
-        return false;
+        return 0.0;
     };
 
     let params = serde_json::json!({
@@ -163,7 +186,11 @@ pub unsafe extern "C" fn achievementd_unlock(achievement_id: *const c_char) -> b
         "achievements": [achievement_id],
     });
 
-    send_request("unlock", params).is_ok()
+    if send_request("unlock", params).is_ok() {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// # Safety
@@ -171,29 +198,42 @@ pub unsafe extern "C" fn achievementd_unlock(achievement_id: *const c_char) -> b
 /// `event` must be either null or a valid pointer to a NUL-terminated C
 /// string that remains valid for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn achievementd_event(event: *const c_char, count: u64) -> bool {
+pub unsafe extern "C" fn achievementd_event(event: *const c_char, count: f64) -> f64 {
     let Some(event) = c_string(event) else {
-        return false;
+        return 0.0;
     };
 
     let Some((game_id, user)) = credentials() else {
-        return false;
+        return 0.0;
     };
 
     let params = serde_json::json!({
         "game": game_id,
         "username": user,
         "event": event,
-        "count": count,
+        "count": count_from_f64(count),
     });
 
-    send_request("event", params).is_ok()
+    if send_request("event", params).is_ok() {
+        1.0
+    } else {
+        0.0
+    }
 }
 
+/// Holds the most recent snapshot string so it stays valid until the next call.
+/// GameMaker copies the returned string immediately, so a single slot is enough.
+static SNAPSHOT: Mutex<Option<CString>> = Mutex::new(None);
+
 #[no_mangle]
-pub extern "C" fn achievementd_snapshot() -> *mut c_char {
+pub extern "C" fn achievementd_snapshot() -> *const c_char {
+    let mut slot = SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = None;
+
     let Some((game_id, user)) = credentials() else {
-        return std::ptr::null_mut();
+        return std::ptr::null();
     };
 
     let params = serde_json::json!({
@@ -204,27 +244,34 @@ pub extern "C" fn achievementd_snapshot() -> *mut c_char {
     match send_request("snapshot", params) {
         Ok(result) => {
             let json = serde_json::to_string(&result).unwrap_or_default();
-            CString::new(json)
-                .map(|s| s.into_raw())
-                .unwrap_or(std::ptr::null_mut())
+            match CString::new(json) {
+                Ok(value) => {
+                    let ptr = value.as_ptr();
+                    *slot = Some(value);
+                    ptr
+                }
+                Err(_) => std::ptr::null(),
+            }
         }
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => std::ptr::null(),
     }
 }
 
+/// Kept for ABI compatibility with earlier SDK copies. Snapshot strings are now
+/// owned by the library, so this is intentionally a no-op.
+///
 /// # Safety
 ///
-/// `ptr` must be null or a pointer previously returned by
-/// [`achievementd_snapshot`] that has not already been freed.
+/// `ptr` is ignored; any value (including null) is accepted.
 #[no_mangle]
-pub unsafe extern "C" fn achievementd_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        drop(CString::from_raw(ptr));
-    }
-}
+pub unsafe extern "C" fn achievementd_free_string(_ptr: *mut c_char) {}
 
 #[no_mangle]
-pub extern "C" fn achievementd_is_available() -> bool {
+pub extern "C" fn achievementd_is_available() -> f64 {
     let socket_path = get_socket_path();
-    UnixStream::connect(&socket_path).is_ok()
+    if UnixStream::connect(&socket_path).is_ok() {
+        1.0
+    } else {
+        0.0
+    }
 }
